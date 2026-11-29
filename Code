@@ -1,0 +1,992 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <Preferences.h>
+#include <time.h>
+
+// ============================================================
+// PIN CONFIGURATION
+// ============================================================
+
+// I2C
+#define SDA_PIN 4
+#define SCL_PIN 5
+
+// SETUP BUTTON
+// GPIO10 -> Push Button -> 3.3V
+#define SETUP_BUTTON 10
+
+// LEDs
+#define BLUE_LED 3
+#define RED_LED 19
+
+// ============================================================
+// OLED CONFIGURATION
+// ============================================================
+
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_RESET -1
+#define SCREEN_ADDRESS 0x3C
+
+Adafruit_SSD1306 display(
+  SCREEN_WIDTH,
+  SCREEN_HEIGHT,
+  &Wire,
+  OLED_RESET
+);
+
+// ============================================================
+// SHT30
+// ============================================================
+
+#define SHT30_ADDRESS 0x44
+
+// ============================================================
+// WEB SERVER
+// ============================================================
+
+WebServer server(80);
+
+// ============================================================
+// PREFERENCES
+// ============================================================
+
+Preferences preferences;
+
+String savedSSID = "";
+String savedPassword = "";
+String savedName = "";
+String savedServer = "";
+
+// ============================================================
+// SETUP MODE
+// ============================================================
+
+bool setupMode = false;
+
+unsigned long setupStartTime = 0;
+const unsigned long SETUP_TIMEOUT = 60000;
+
+// ============================================================
+// BUTTON DEBOUNCE
+// ============================================================
+
+bool lastRawButtonState = LOW;
+bool debouncedButtonState = LOW;
+
+unsigned long lastDebounceTime = 0;
+const unsigned long debounceDelay = 50;
+
+// ============================================================
+// DISPLAY
+// ============================================================
+
+unsigned long lastDisplayChange = 0;
+const unsigned long DISPLAY_INTERVAL = 3000;
+
+int displayPage = 0;
+
+// ============================================================
+// TOWER LIGHT
+// ============================================================
+
+unsigned long lastTowerLight = 0;
+bool towerState = false;
+
+const unsigned long TOWER_INTERVAL = 500;
+
+// ============================================================
+// SENSOR VALUES
+// ============================================================
+
+float temperature = 0.0;
+float humidity = 0.0;
+
+bool sensorOK = false;
+
+// ============================================================
+// NTP
+// ============================================================
+
+const long GMT_OFFSET_SEC = 19800;
+const int DAYLIGHT_OFFSET_SEC = 0;
+
+// ============================================================
+// READ SHT30
+// ============================================================
+
+bool readSHT30(float &temp, float &hum) {
+
+  Wire.beginTransmission(SHT30_ADDRESS);
+
+  Wire.write(0x2C);
+  Wire.write(0x06);
+
+  if (Wire.endTransmission() != 0) {
+    return false;
+  }
+
+  delay(20);
+
+  Wire.requestFrom(SHT30_ADDRESS, 6);
+
+  if (Wire.available() != 6) {
+    return false;
+  }
+
+  uint16_t rawTemp =
+    ((uint16_t)Wire.read() << 8) |
+    Wire.read();
+
+  Wire.read();  // temperature CRC
+
+  uint16_t rawHum =
+    ((uint16_t)Wire.read() << 8) |
+    Wire.read();
+
+  Wire.read();  // humidity CRC
+
+  temp = -45.0 + (175.0 * rawTemp / 65535.0);
+
+  hum = 100.0 * rawHum / 65535.0;
+
+  return true;
+}
+
+// ============================================================
+// OLED BASIC FUNCTIONS
+// ============================================================
+
+void clearDisplay() {
+
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+}
+
+// ============================================================
+// DISPLAY TEMPERATURE / HUMIDITY
+// ============================================================
+
+void showTemperatureHumidity() {
+
+  display.clearDisplay();
+
+  display.setTextColor(SSD1306_WHITE);
+
+  display.setTextSize(2);
+
+  display.setCursor(0, 5);
+  display.print("T:");
+  display.print(temperature, 1);
+  display.println(" C");
+
+  display.setCursor(0, 35);
+  display.print("H:");
+  display.print(humidity, 1);
+  display.println(" %");
+
+  display.display();
+}
+
+// ============================================================
+// DISPLAY TIME / DATE
+// ============================================================
+
+void showTimeDate() {
+
+  struct tm timeinfo;
+
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+
+  if (!getLocalTime(&timeinfo)) {
+
+    display.setTextSize(1);
+    display.setCursor(0, 0);
+    display.println("Time unavailable");
+
+    display.display();
+
+    return;
+  }
+
+  char timeString[20];
+  char dateString[20];
+
+  strftime(
+    timeString,
+    sizeof(timeString),
+    "%I:%M:%S %p",
+    &timeinfo
+  );
+
+  strftime(
+    dateString,
+    sizeof(dateString),
+    "%d/%m/%Y",
+    &timeinfo
+  );
+
+  display.setTextSize(2);
+
+  display.setCursor(0, 5);
+  display.println(timeString);
+
+  display.setCursor(0, 35);
+  display.setTextSize(1);
+  display.println(dateString);
+
+  display.display();
+}
+
+// ============================================================
+// DISPLAY IP
+// ============================================================
+
+void showIP() {
+
+  display.clearDisplay();
+
+  display.setTextColor(SSD1306_WHITE);
+
+  display.setTextSize(1);
+
+  display.setCursor(0, 0);
+  display.println("WiFi Connected");
+
+  display.setCursor(0, 20);
+  display.println("IP Address:");
+
+  display.setCursor(0, 35);
+  display.println(WiFi.localIP());
+
+  display.display();
+}
+
+// ============================================================
+// DISPLAY SENSOR STATUS
+// ============================================================
+
+void showSensorStatus() {
+
+  display.clearDisplay();
+
+  display.setTextColor(SSD1306_WHITE);
+
+  display.setTextSize(1);
+
+  display.setCursor(0, 0);
+  display.println("SHT30 SENSOR");
+
+  display.setCursor(0, 20);
+
+  if (sensorOK) {
+    display.println("STATUS: OK");
+  } else {
+    display.println("STATUS: ERROR");
+  }
+
+  display.display();
+}
+
+// ============================================================
+// DISPLAY SETUP MODE
+// ============================================================
+
+void showSetupScreen() {
+
+  display.clearDisplay();
+
+  display.setTextColor(SSD1306_WHITE);
+
+  display.setTextSize(2);
+
+  display.setCursor(0, 0);
+  display.println("SETUP");
+
+  display.setTextSize(1);
+
+  display.setCursor(0, 30);
+  display.println("WiFi:");
+
+  display.setCursor(0, 45);
+  display.println("SHT30_SETUP");
+
+  display.display();
+}
+
+// ============================================================
+// TOWER LIGHT
+// ============================================================
+
+void updateTowerLight() {
+
+  if (millis() - lastTowerLight >= TOWER_INTERVAL) {
+
+    lastTowerLight = millis();
+
+    towerState = !towerState;
+
+    if (towerState) {
+
+      digitalWrite(BLUE_LED, LOW);
+      digitalWrite(RED_LED, HIGH);
+
+    } else {
+
+      digitalWrite(BLUE_LED, HIGH);
+      digitalWrite(RED_LED, LOW);
+    }
+  }
+}
+
+// ============================================================
+// LOAD SETTINGS
+// ============================================================
+
+void loadSettings() {
+
+  preferences.begin("monitor", true);
+
+  savedSSID =
+    preferences.getString("ssid", "");
+
+  savedPassword =
+    preferences.getString("password", "");
+
+  savedName =
+    preferences.getString("name", "");
+
+  savedServer =
+    preferences.getString("server", "");
+
+  preferences.end();
+}
+
+// ============================================================
+// SAVE SETTINGS
+// ============================================================
+
+void saveSettings(
+  String ssid,
+  String password,
+  String name,
+  String serverAddress
+) {
+
+  preferences.begin("monitor", false);
+
+  preferences.putString("ssid", ssid);
+  preferences.putString("password", password);
+  preferences.putString("name", name);
+  preferences.putString("server", serverAddress);
+
+  preferences.end();
+
+  savedSSID = ssid;
+  savedPassword = password;
+  savedName = name;
+  savedServer = serverAddress;
+}
+
+// ============================================================
+// SETUP WEB PAGE
+// ============================================================
+
+void handleRoot() {
+
+  String html = "";
+
+  html += "<!DOCTYPE html>";
+  html += "<html>";
+  html += "<head>";
+  html += "<meta name='viewport' content='width=device-width,initial-scale=1'>";
+  html += "<title>SHT30 Setup</title>";
+  html += "</head>";
+
+  html += "<body>";
+
+  html += "<h2>SHT30 Monitor Setup</h2>";
+
+  html += "<form action='/save' method='POST'>";
+
+  html += "<label>WiFi SSID</label><br>";
+  html += "<input name='ssid' value='" + savedSSID + "'><br><br>";
+
+  html += "<label>WiFi Password</label><br>";
+  html += "<input type='password' name='password'><br><br>";
+
+  html += "<label>Device Name</label><br>";
+  html += "<input name='name' value='" + savedName + "'><br><br>";
+
+  html += "<label>Server</label><br>";
+  html += "<input name='server' value='" + savedServer + "'><br><br>";
+
+  html += "<input type='submit' value='SAVE'>";
+
+  html += "</form>";
+
+  html += "</body>";
+  html += "</html>";
+
+  server.send(200, "text/html", html);
+}
+
+// ============================================================
+// SAVE WEB CONFIGURATION
+// ============================================================
+
+void handleSave() {
+
+  String ssid =
+    server.arg("ssid");
+
+  String password =
+    server.arg("password");
+
+  String name =
+    server.arg("name");
+
+  String serverAddress =
+    server.arg("server");
+
+  saveSettings(
+    ssid,
+    password,
+    name,
+    serverAddress
+  );
+
+  server.send(
+    200,
+    "text/html",
+    "<h2>Configuration Saved</h2>"
+    "<p>Restarting...</p>"
+  );
+
+  delay(1500);
+
+  ESP.restart();
+}
+
+// ============================================================
+// START SETUP MODE
+// ============================================================
+
+void startSetupMode() {
+
+  setupMode = true;
+
+  setupStartTime = millis();
+
+  WiFi.disconnect(true);
+
+  delay(300);
+
+  WiFi.mode(WIFI_AP);
+
+  WiFi.softAP("SHT30_SETUP");
+
+  IPAddress apIP =
+    WiFi.softAPIP();
+
+  Serial.println();
+  Serial.println("==============================");
+  Serial.println("SETUP MODE");
+  Serial.println("==============================");
+
+  Serial.print("AP SSID: ");
+  Serial.println("SHT30_SETUP");
+
+  Serial.print("AP IP: ");
+  Serial.println(apIP);
+
+  Serial.println("==============================");
+
+  server.on("/", HTTP_GET, handleRoot);
+
+  server.on("/save", HTTP_POST, handleSave);
+
+  server.begin();
+
+  showSetupScreen();
+}
+
+// ============================================================
+// STOP SETUP MODE
+// ============================================================
+
+void stopSetupMode() {
+
+  setupMode = false;
+
+  server.stop();
+
+  WiFi.softAPdisconnect(true);
+
+  Serial.println("Setup mode stopped.");
+}
+
+// ============================================================
+// CONNECT TO WIFI
+// ============================================================
+
+bool connectToWiFi() {
+
+  if (savedSSID.length() == 0) {
+
+    Serial.println("No WiFi credentials saved.");
+
+    return false;
+  }
+
+  Serial.println();
+  Serial.println("Connecting to WiFi...");
+
+  Serial.print("SSID: ");
+  Serial.println(savedSSID);
+
+  WiFi.mode(WIFI_STA);
+
+  WiFi.begin(
+    savedSSID.c_str(),
+    savedPassword.c_str()
+  );
+
+  unsigned long startTime =
+    millis();
+
+  while (
+    WiFi.status() != WL_CONNECTED &&
+    millis() - startTime < 20000
+  ) {
+
+    delay(500);
+
+    Serial.print(".");
+  }
+
+  Serial.println();
+
+  if (WiFi.status() == WL_CONNECTED) {
+
+    Serial.println("WiFi connected.");
+
+    Serial.print("IP: ");
+    Serial.println(WiFi.localIP());
+
+    return true;
+  }
+
+  Serial.println("WiFi connection failed.");
+
+  return false;
+}
+
+// ============================================================
+// BUTTON HANDLER
+// ============================================================
+
+void checkSetupButton() {
+
+  bool rawState =
+    digitalRead(SETUP_BUTTON);
+
+  if (rawState != lastRawButtonState) {
+
+    lastDebounceTime =
+      millis();
+
+    lastRawButtonState =
+      rawState;
+  }
+
+  if (
+    millis() - lastDebounceTime >
+    debounceDelay
+  ) {
+
+    if (
+      rawState !=
+      debouncedButtonState
+    ) {
+
+      debouncedButtonState =
+        rawState;
+
+      if (debouncedButtonState == HIGH) {
+
+        Serial.println();
+        Serial.println(
+          "SETUP BUTTON PRESSED"
+        );
+
+        if (!setupMode) {
+
+          startSetupMode();
+
+        } else {
+
+          stopSetupMode();
+        }
+      }
+    }
+  }
+}
+
+// ============================================================
+// INITIALIZE SENSOR
+// ============================================================
+
+void initializeSensor() {
+
+  Wire.begin(
+    SDA_PIN,
+    SCL_PIN
+  );
+
+  delay(100);
+
+  float t;
+  float h;
+
+  if (readSHT30(t, h)) {
+
+    temperature = t;
+    humidity = h;
+
+    sensorOK = true;
+
+    Serial.println("SHT30 detected.");
+
+  } else {
+
+    sensorOK = false;
+
+    Serial.println(
+      "SHT30 sensor not detected."
+    );
+  }
+}
+
+// ============================================================
+// SETUP
+// ============================================================
+
+void setup() {
+
+  Serial.begin(115200);
+
+  delay(1000);
+
+  Serial.println();
+  Serial.println("==============================");
+  Serial.println("SHT30 MONITOR");
+  Serial.println("==============================");
+
+  // ----------------------------------------------------------
+  // GPIO
+  // ----------------------------------------------------------
+
+  pinMode(
+    SETUP_BUTTON,
+    INPUT_PULLDOWN
+  );
+
+  pinMode(
+    BLUE_LED,
+    OUTPUT
+  );
+
+  pinMode(
+    RED_LED,
+    OUTPUT
+  );
+
+  Serial.println(
+    "SETUP BUTTON = GPIO10"
+  );
+
+  // Initial LED state
+  digitalWrite(
+    BLUE_LED,
+    HIGH
+  );
+
+  digitalWrite(
+    RED_LED,
+    LOW
+  );
+
+  // ----------------------------------------------------------
+  // I2C
+  // ----------------------------------------------------------
+
+  Wire.begin(
+    SDA_PIN,
+    SCL_PIN
+  );
+
+  // ----------------------------------------------------------
+  // OLED
+  // ----------------------------------------------------------
+
+  if (
+    !display.begin(
+      SSD1306_SWITCHCAPVCC,
+      SCREEN_ADDRESS
+    )
+  ) {
+
+    Serial.println(
+      "OLED initialization failed."
+    );
+
+  } else {
+
+    Serial.println(
+      "OLED initialized."
+    );
+
+    display.clearDisplay();
+
+    display.setTextColor(
+      SSD1306_WHITE
+    );
+
+    display.setTextSize(1);
+
+    display.setCursor(0, 0);
+
+    display.println(
+      "SHT30 Monitor"
+    );
+
+    display.setCursor(0, 20);
+
+    display.println(
+      "Starting..."
+    );
+
+    display.display();
+
+    delay(1500);
+  }
+
+  // ----------------------------------------------------------
+  // SENSOR
+  // ----------------------------------------------------------
+
+  initializeSensor();
+
+  // ----------------------------------------------------------
+  // LOAD SAVED SETTINGS
+  // ----------------------------------------------------------
+
+  loadSettings();
+
+  // ----------------------------------------------------------
+  // BUTTON INITIAL STATE
+  // ----------------------------------------------------------
+
+  lastRawButtonState =
+    digitalRead(
+      SETUP_BUTTON
+    );
+
+  debouncedButtonState =
+    lastRawButtonState;
+
+  // ----------------------------------------------------------
+  // CHECK BUTTON AT BOOT
+  // ----------------------------------------------------------
+
+  if (
+    digitalRead(SETUP_BUTTON) ==
+    HIGH
+  ) {
+
+    Serial.println(
+      "GPIO10 HIGH at startup."
+    );
+
+    startSetupMode();
+
+    return;
+  }
+
+  // ----------------------------------------------------------
+  // CONNECT TO SAVED WIFI
+  // ----------------------------------------------------------
+
+  if (savedSSID.length() > 0) {
+
+    if (connectToWiFi()) {
+
+      configTime(
+        GMT_OFFSET_SEC,
+        DAYLIGHT_OFFSET_SEC,
+        "pool.ntp.org",
+        "time.nist.gov"
+      );
+
+      Serial.println(
+        "NTP configured."
+      );
+
+    } else {
+
+      Serial.println(
+        "WiFi failed."
+      );
+
+      Serial.println(
+        "PRESS GPIO10 FOR SETUP"
+      );
+    }
+
+  } else {
+
+    Serial.println();
+    Serial.println(
+      "No WiFi credentials saved."
+    );
+
+    Serial.println(
+      "PRESS GPIO10 FOR SETUP"
+    );
+  }
+
+  Serial.println();
+  Serial.println(
+    "System ready."
+  );
+
+  Serial.println(
+    "Setup Button: GPIO10"
+  );
+}
+
+// ============================================================
+// LOOP
+// ============================================================
+
+void loop() {
+
+  // ----------------------------------------------------------
+  // BUTTON
+  // ----------------------------------------------------------
+
+  checkSetupButton();
+
+  // ----------------------------------------------------------
+  // SETUP MODE
+  // ----------------------------------------------------------
+
+  if (setupMode) {
+
+    server.handleClient();
+
+    updateTowerLight();
+
+    showSetupScreen();
+
+    if (
+      millis() - setupStartTime >
+      SETUP_TIMEOUT
+    ) {
+
+      Serial.println(
+        "Setup timeout."
+      );
+
+      stopSetupMode();
+    }
+
+    delay(5);
+
+    return;
+  }
+
+  // ----------------------------------------------------------
+  // SENSOR UPDATE
+  // ----------------------------------------------------------
+
+  static unsigned long lastSensorRead = 0;
+
+  if (
+    millis() - lastSensorRead >=
+    5000
+  ) {
+
+    lastSensorRead =
+      millis();
+
+    float t;
+    float h;
+
+    if (readSHT30(t, h)) {
+
+      temperature = t;
+      humidity = h;
+
+      sensorOK = true;
+
+    } else {
+
+      sensorOK = false;
+    }
+  }
+
+  // ----------------------------------------------------------
+  // DISPLAY PAGE
+  // ----------------------------------------------------------
+
+  if (
+    millis() - lastDisplayChange >=
+    DISPLAY_INTERVAL
+  ) {
+
+    lastDisplayChange =
+      millis();
+
+    displayPage++;
+
+    if (displayPage > 3) {
+
+      displayPage = 0;
+    }
+  }
+
+  switch (displayPage) {
+
+    case 0:
+      showTemperatureHumidity();
+      break;
+
+    case 1:
+      showTimeDate();
+      break;
+
+    case 2:
+      showIP();
+      break;
+
+    case 3:
+      showSensorStatus();
+      break;
+  }
+
+  // ----------------------------------------------------------
+  // NORMAL MODE LED
+  // ----------------------------------------------------------
+
+  updateTowerLight();
+
+  delay(5);
+}
