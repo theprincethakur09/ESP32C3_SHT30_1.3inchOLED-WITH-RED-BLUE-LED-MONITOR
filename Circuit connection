@@ -1,0 +1,22 @@
+ESP32-C3 WROOM-02
+
+GPIO4  ───────── SDA  OLED
+GPIO5  ───────── SCL  OLED
+3.3V   ───────── VCC  OLED
+GND    ───────── GND  OLED
+
+SETUP BUTTON
+GPIO10 ── Tactical Switch ── 3.3V
+          |
+    RESISTOR 
+     10K OHM
+          | 
+      GND
+
+
+3.3V ── LED ── GPIO3
+             BLUE LED
+             ACTIVE LOW
+
+
+GPIO19 ─────── RED LED
